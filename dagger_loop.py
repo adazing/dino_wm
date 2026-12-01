@@ -540,6 +540,22 @@ def main(cfg):
         if done_marker.is_file():
             print(f"[dagger] round {r}: already done, skipping")
             prev_ckpt = train_ckpt if train_ckpt.is_file() else prev_ckpt
+            # A resume has to restore the WORLD MODEL pointer too, not only the policy
+            # checkpoint. wm_base/wm_name/wm_epoch are initialised to the ORIGINAL pretrained
+            # checkpoint at startup and rebound only by a fine-tune that actually RUNS in this
+            # process, so skipping a finished round used to leave them pointing at the pretrained
+            # model. The first round after a resume then generated with the PRETRAINED world
+            # model, and under wm_finetune_from=chain its fine-tune started from the pretrained
+            # model as well, silently discarding every previous round's adaptation and restarting
+            # the chain. Measured on 2026-12-01: w1c_ft, w1d_noclamp and w5a_s36 each timed out
+            # after round 4 and resumed at round 5, and all three report the pretrained model's
+            # exact wm_latent_err (44.1743 unshifted) at round 5 -- bit-identical to the frozen
+            # arm, which is impossible for a chained fine-tune. w3a_avg ran its rounds in a single
+            # job, never resumed, and shows no such reset.
+            if (rdir / "outputs" / "wm").is_dir():
+                wm_base, wm_name, wm_epoch = str(rdir), "wm", "latest"
+                print(f"[dagger] round {r}: restored fine-tuned world model "
+                      f"{rdir / 'outputs' / 'wm'} for the chain")
             continue
         rdir.mkdir(parents=True, exist_ok=True)
 
