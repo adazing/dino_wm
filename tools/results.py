@@ -4,6 +4,10 @@ Everything comes from files the loop already wrote:
   rounds/round_NN/train/metrics_final.json   the reported metric, per round
   dagger_summary.json                        planner success per round, per generation arm
   rounds/round_NN/relabel_eval.json          planner vs policy on identical tasks (needs B8 fixed)
+  rounds/round_NN/gen/measure/planned/manifest.json
+                                             the fixed-task measurement arm: planner success AND
+                                             world-model latent error on the SAME tasks every
+                                             round, so both are comparable across rounds and arms
 
 usage:
   python tools/results.py $SCRATCH/dagger/w1a_nodag $SCRATCH/dagger/w1b_froz ...
@@ -24,6 +28,22 @@ def _load(p):
         return None
 
 
+def measure_row(arm, rnd):
+    """The fixed-task measurement arm for one round.
+
+    Two sources, in order. `dagger_summary.json` carries a "measure" key only for rounds run
+    after that was added to dagger_loop.py, so for every earlier round the authoritative copy is
+    the generation subprocess manifest, which has existed all along. Reading the manifest is what
+    makes this column recoverable for arms that already finished.
+
+    The arm runs from round 1 onward: it is gated on the relabel pass having run, and round 0 has
+    no policy to relabel from, so round 0 legitimately has no row.
+    """
+    p = os.path.join(arm, "rounds", "round_%02d" % rnd, "gen", "measure", "planned",
+                     "manifest.json")
+    return _load(p) or {}
+
+
 def arm_rows(arm, metric):
     """Per round: the reported metric, the planner's own success, and the relabel gap."""
     summ = _load(os.path.join(arm, "dagger_summary.json")) or {}
@@ -42,6 +62,7 @@ def arm_rows(arm, metric):
             return hits[0] if hits else None
         s = by_round.get(rnd, {})
         gen = (s.get("generated") or {})
+        msr = s.get("measure") or measure_row(arm, rnd)
         rel = _load(os.path.join(d, "relabel_eval.json"))
         gap = None
         if isinstance(rel, list) and rel:
@@ -60,7 +81,8 @@ def arm_rows(arm, metric):
             "sel_epoch": m.get("select_best_epoch"),
             "plan_random": (gen.get("random") or {}).get("success_rate"),
             "plan_relabel": (gen.get("relabel") or {}).get("success_rate"),
-            "plan_measure": (gen.get("measure") or {}).get("success_rate"),
+            "plan_measure": msr.get("success_rate"),
+            "wm_err": msr.get("wm_latent_err"),
             "pool": s.get("pool_trajectories"),
             "gap": gap,
             "done": os.path.isfile(os.path.join(d, "DONE")),
@@ -98,41 +120,57 @@ def main():
             continue
         done = sum(1 for r in rows if r["done"])
         print("### %s   (%d/%d rounds complete)" % (name, done, len(rows)))
-        print("  rnd   best  final sel_ep  plan_rnd plan_rel plan_msr   pool    gap")
+        print("  rnd   best  final sel_ep  plan_rnd plan_rel plan_msr  wm_err   pool    gap")
         for r in rows:
-            print("  %3d %s %s %s   %s %s %s %s %s"
+            print("  %3d %s %s %s   %s %s %s %s %s %s"
                   % (r["round"], fmt(r["best"]), fmt(r["final"]), fmt(r["sel_epoch"], 6, 0),
                      fmt(r["plan_random"], 8), fmt(r["plan_relabel"], 8),
-                     fmt(r["plan_measure"], 8), fmt(r["pool"], 6, 0), fmt(r["gap"], 6)))
+                     fmt(r["plan_measure"], 8), fmt(r["wm_err"], 7, 4),
+                     fmt(r["pool"], 6, 0), fmt(r["gap"], 6)))
         vals = [r["best"] for r in rows if r["best"] is not None]
         msr = [r["plan_measure"] for r in rows if r["plan_measure"] is not None]
+        we = [r["wm_err"] for r in rows if r["wm_err"] is not None]
         ep0 = sum(1 for r in rows if r["sel_epoch"] == 0)
         n_ep = sum(1 for r in rows if r["sel_epoch"] is not None)
         if vals:
             print("  -> best over the arm %.3f   last round %.3f   mean %.3f"
                   % (max(vals), vals[-1], sum(vals) / len(vals)))
         if msr:
-            print("  -> measure arm (fixed tasks, distance-controlled): mean %.3f over %d rounds"
-                  % (sum(msr) / len(msr), len(msr)))
+            print("  -> measure arm (fixed tasks, identical every round): mean %.3f over %d "
+                  "rounds, first %.3f -> last %.3f"
+                  % (sum(msr) / len(msr), len(msr), msr[0], msr[-1]))
+        if we:
+            # The direct read on whether fine-tuning improves the world model: its own prediction
+            # error on the SAME tasks every round. Lower is better. A frozen arm should be flat.
+            print("  -> world-model latent error on those fixed tasks: first %.4f -> last %.4f "
+                  "(%+.1f%%), mean %.4f"
+                  % (we[0], we[-1], 100.0 * (we[-1] - we[0]) / max(abs(we[0]), 1e-12),
+                     sum(we) / len(we)))
         if n_ep:
             print("  -> rounds whose best epoch was 0 (training improved nothing): %d/%d"
                   % (ep0, n_ep))
         print()
         summary.append((name, max(vals) if vals else None, vals[-1] if vals else None,
-                        (sum(msr) / len(msr)) if msr else None, done, len(rows)))
+                        (sum(msr) / len(msr)) if msr else None,
+                        (sum(we) / len(we)) if we else None, done, len(rows)))
 
     if len(summary) > 1:
-        print("=" * 74)
-        print("%-16s %8s %8s %10s %10s" % ("arm", "best", "last", "measure", "rounds"))
-        for n, b, l, m, d, t in summary:
-            print("%-16s %8s %8s %10s %10s"
-                  % (n, fmt(b, 8), fmt(l, 8), fmt(m, 10), "%d/%d" % (d, t)))
-        print("=" * 74)
+        print("=" * 85)
+        print("%-16s %8s %8s %10s %10s %10s"
+              % ("arm", "best", "last", "measure", "wm_err", "rounds"))
+        for n, b, l, m, w, d, t in summary:
+            print("%-16s %8s %8s %10s %10s %10s"
+                  % (n, fmt(b, 8), fmt(l, 8), fmt(m, 10), fmt(w, 10, 4),
+                     "%d/%d" % (d, t)))
+        print("=" * 85)
         print("best = the highest value the arm reached on any round; last = its final round.")
         print("measure = planner success on a FIXED task set repeated every round, so it is the")
         print("one planner number comparable across arms and rounds.")
         print("plan_rnd/plan_rel = the planner's success on that round's own generated tasks,")
         print("whose difficulty RISES every round by design -- not comparable across rounds.")
+        print("wm_err = the world model's own latent prediction error on the measure arm's fixed")
+        print("tasks. LOWER IS BETTER. This is the direct test of whether fine-tuning helps:")
+        print("a frozen arm should be flat across rounds, a fine-tuned arm should fall.")
     return 0
 
 

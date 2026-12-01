@@ -62,6 +62,71 @@ def _shift_overrides(cfg):
     return out
 
 
+# Config GROUPS that belong to a CHILD process, not to this loop. dagger_loop.py does no planning
+# and no training itself: it launches generate_planned_trajectories.py, train.py and
+# train_policy.py as separate processes, each of which loads its OWN config. So a key in one of
+# these groups has no effect here unless this file forwards it explicitly, and Hydra "++" creates
+# a missing key SILENTLY -- it does not error the way a bare "key=value" would. That combination
+# is how ++planner.action_clamp=null and ++planner.opt_steps=25 were accepted on the loop command
+# line, stored where nothing reads them, and discarded, leaving w1d_noclamp and w4b_opt to each
+# burn about 48 GPU-hours running an unmodified copy of w1c_ft. _planner_overrides forwards the
+# planner group; _check_child_group_overrides refuses to start on any of the rest.
+_CHILD_ONLY_GROUPS = ("encoder", "predictor", "decoder", "policy", "env", "dataset",
+                      "action_encoder", "proprio_encoder", "training", "optim")
+
+
+def _flat_overrides(prefix, node):
+    """Render a config subtree as a flat list of Hydra ++a.b.c=value overrides."""
+    out = []
+    try:
+        items = list(dict(node).items())
+    except (TypeError, ValueError):
+        return ["++%s=%s" % (prefix, _hy(node))]
+    for k, v in items:
+        key = "%s.%s" % (prefix, k)
+        if hasattr(v, "keys"):
+            out += _flat_overrides(key, v)
+        else:
+            out.append("++%s=%s" % (key, _hy(v)))
+    return out
+
+
+def _planner_overrides(cfg):
+    """Forward every planner.* key set on the dagger config to the generation subprocess.
+
+    The CEM planner runs inside generate_planned_trajectories.py, which loads conf/planner/*.yaml
+    for itself. Neither dagger config ships a `planner` block, so this returns nothing unless the
+    caller set one, and then it carries exactly the keys the caller set and no defaults.
+
+    This also goes to the MEASUREMENT arm, deliberately. That arm plans a fixed task set with the
+    round's world model, and if its planner settings differed from the arm's own the two would
+    disagree about the search being measured -- the same failure _shift_overrides exists to
+    prevent for the environment.
+    """
+    pl = cfg.get("planner", None)
+    return _flat_overrides("planner", pl) if pl else []
+
+
+def _check_child_group_overrides(cfg):
+    """Refuse to start when a child process config group was set on the LOOP config.
+
+    Every group in _CHILD_ONLY_GROUPS is read by a child process and forwarded by nothing here,
+    so setting one on the loop is always a silent no-op. Neither dagger config defines any of
+    them, so a key found here can only have come from the caller command line. Raising costs a
+    second; not raising has cost two whole arms.
+    """
+    bad = sorted(g for g in _CHILD_ONLY_GROUPS if cfg.get(g, None))
+    if not bad:
+        return
+    raise ValueError(
+        "these config groups were set on the dagger config but are read only by the child "
+        "processes this loop launches, so they would be silently ignored: "
+        + ", ".join(bad)
+        + ". Route each to the child that reads it: gen_overrides=[...] reaches generation, "
+          "train_overrides=[...] reaches policy training, wm_overrides=[...] reaches the "
+          "world-model fine-tune. planner.* is the one exception and IS forwarded.")
+
+
 def _hy(v):
     """Render a Python value for a Hydra "++key=value" override.
 
@@ -351,6 +416,12 @@ def main(cfg):
     # running pool totals, rebuilt from the summary so a resume continues the counts
     pool_traj = sum(int(x.get("trajectories_added") or 0) for x in summary["rounds"])
     pool_succ = sum(int(x.get("successes_added") or 0) for x in summary["rounds"])
+    # Fail now, not in 48 hours, if a child process config group was set on this loop.
+    _check_child_group_overrides(cfg)
+    _plan_ovr = _planner_overrides(cfg)
+    if _plan_ovr:
+        print("[dagger] forwarding to the planner: " + " ".join(_plan_ovr))
+
     base_seed = int(cfg.seed)
     # the world model generation plans with. wm_finetune replaces it after every round.
     wm_base, wm_name, wm_epoch = cfg.ckpt_base_path, cfg.model_name, cfg.model_epoch
@@ -498,6 +569,10 @@ def main(cfg):
         # 2.
         n_new_shards = 0
         gen_counts = {}
+        # The measurement arm row. Kept OUT of gen_counts on purpose: gen_counts is summed into
+        # trajectories_added and the running pool totals, and measure trajectories are never
+        # absorbed into the pool, so adding them there would inflate every pool count.
+        measure_row = None
         tag_ran_relabel = False
         for tag, count, extra in (
                 ("random", n_planner, []),
@@ -528,7 +603,8 @@ def main(cfg):
                 cmd += [f"++env_start_method={cfg.env_start_method}"]
             cmd += _wandb_args(_run_name(f"r{r:02d}-gen-{tag}"),
                                "generate" if tag == "random" else "relabel")
-            cmd += extra + _shift_overrides(cfg) + [str(o) for o in (cfg.get("gen_overrides") or [])]
+            cmd += (extra + _shift_overrides(cfg) + _planner_overrides(cfg)
+                    + [str(o) for o in (cfg.get("gen_overrides") or [])])
             rc, dt = _run(cmd, log_dir / f"round{r:02d}_gen_{tag}.log",
                           f"round {r}: generate ({tag}, {count} trajectories)",
                           summary_log=log_path)
@@ -599,16 +675,18 @@ def main(cfg):
             if cfg.get("env_start_method", None):
                 cmd += [f"++env_start_method={cfg.env_start_method}"]
             cmd += _wandb_args(_run_name(f"r{r:02d}-gen-measure"), "measure")
-            cmd += _shift_overrides(cfg) + [str(o) for o in (cfg.get("gen_overrides") or [])]
+            cmd += (_shift_overrides(cfg) + _planner_overrides(cfg)
+                    + [str(o) for o in (cfg.get("gen_overrides") or [])])
             rc, _dt = _run(cmd, log_dir / f"round{r:02d}_gen_measure.log",
                            f"round {r}: measurement arm ({_n_probe} trajectories, not trained on)",
                            summary_log=log_path)
             _mf = sub_m / "planned" / "manifest.json"
             if rc == 0 and _mf.is_file():
                 _m = json.loads(_mf.read_text())
-                _loop_log({f"gen_measure/{k}": _m.get(k) for k in
-                           ("trajectories", "successes", "success_rate", "coverage",
-                            "wm_latent_err", "wm_latent_err_median", "wm_latent_err_p90")}, r)
+                measure_row = {k: _m.get(k) for k in
+                               ("trajectories", "successes", "success_rate", "coverage",
+                                "wm_latent_err", "wm_latent_err_median", "wm_latent_err_p90")}
+                _loop_log({f"gen_measure/{k}": v for k, v in measure_row.items()}, r)
                 print(f"[dagger] round {r} (measure): {_m.get('trajectories')} trajectories, "
                       f"{_m.get('successes')} reached goal, wm_latent_err "
                       f"{_m.get('wm_latent_err')} -- NOT added to the pool")
@@ -812,6 +890,9 @@ def main(cfg):
             "planner_requested": n_planner, "policy_requested": n_policy,
             # actually produced, per arm and in total
             "generated": gen_counts,
+            # the fixed-task measurement arm, which is NOT part of the pool. Previously this went
+            # only to wandb, so tools/results.py found nothing for its plan_msr column.
+            "measure": measure_row,
             "trajectories_added": _gen_traj, "successes_added": _gen_succ,
             # running pool totals.
             "pool_trajectories": pool_traj, "pool_successes": pool_succ,
