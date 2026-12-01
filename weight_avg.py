@@ -59,15 +59,57 @@ class WeightAverager:
         self.n = 0                  # snapshots taken
         self._avg = {}              # name -> averaged tensor, float params only
         self._names = None          # which state_dict keys are averaged
+        self.coverage = None        # (averaged tensors, trainable float tensors in the model)
 
     @staticmethod
-    def _averageable(model):
-        """Float parameters that require grad. Buffers and frozen tensors are excluded."""
+    def _averageable(sd_vars):
+        """Keys of `state_dict(keep_vars=True)` holding a float parameter that requires grad.
+
+        The selection is made from the TENSORS, never from parameter names. VQ-BeT's VQ-VAE
+        overrides `state_dict` (models/vq_behavior_transformer/vqvae.py:147) and assembles its keys
+        by hand, omitting the separator dot and renaming one submodule:
+
+            named_parameters()  _vqvae_model.encoder.encoder.0.weight
+            state_dict()        _vqvae_model.encoderencoder.0.weight
+            named_parameters()  _vqvae_model.vq_layer.layers.0.embed
+            state_dict()        _vqvae_model.vq_embeddinglayers.0.embed
+
+        So a name from `named_parameters()` is NOT a `state_dict` key for that subtree, and
+        indexing `state_dict()` with one raises KeyError. `train_policy.py:_fix_vqvae_keys`
+        repairs the mangling on LOAD; nothing repairs it on save, and the saved checkpoint
+        carries the mangled keys by design because every loader in the repo runs that repair.
+        Averaging therefore has to live in the mangled key space too.
+
+        `keep_vars=True` returns the live `Parameter` and buffer objects instead of detached
+        copies, so `requires_grad` and the `Parameter` type still separate a trainable weight from
+        a buffer. Buffers -- which is where the VQ codebook lives -- are plain tensors and are
+        excluded, as are frozen parameters and any integer or bool tensor.
+        """
         out = set()
-        for name, p in model.named_parameters():
-            if p.requires_grad and torch.is_floating_point(p):
-                out.add(name)
+        for k, v in sd_vars.items():
+            if (isinstance(v, torch.nn.Parameter) and v.requires_grad
+                    and torch.is_floating_point(v)):
+                out.add(k)
         return out
+
+    def _report_coverage(self, model, sd_vars):
+        """Record and print how much of the model the average actually covers.
+
+        A mismatch means `state_dict` dropped trainable parameters outright rather than merely
+        renaming them, which would leave those weights un-averaged with no error raised anywhere.
+        It is printed rather than fatal so a run is never lost to it, and `self.coverage` keeps the
+        numbers for the training log.
+        """
+        want = sum(1 for _, p in model.named_parameters()
+                   if p.requires_grad and torch.is_floating_point(p))
+        got = len(self._names)
+        self.coverage = (got, want)
+        if got != want:
+            print("[weight_avg] WARNING: averaging %d of %d trainable float parameter tensors. "
+                  "%d are absent from state_dict() and will NOT be averaged."
+                  % (got, want, want - got))
+        else:
+            print("[weight_avg] averaging all %d trainable float parameter tensors" % got)
 
     def _decay(self):
         """EMA weight on the running average. Matches diffusion_ema.EMAModel.get_decay's shape."""
@@ -80,11 +122,12 @@ class WeightAverager:
     @torch.no_grad()
     def update(self, model):
         """Fold the model's current weights into the running average."""
+        sd = model.state_dict(keep_vars=True)
         if self._names is None:
-            self._names = self._averageable(model)
+            self._names = self._averageable(sd)
             if not self._names:
                 raise RuntimeError("WeightAverager found no float parameters requiring grad")
-        sd = model.state_dict()
+            self._report_coverage(model, sd)
         self.n += 1
         if self.n == 1:
             self._avg = {k: sd[k].detach().clone().float() for k in self._names}
@@ -128,6 +171,8 @@ class WeightAverager:
             num += float(torch.sum((a - b) ** 2))
             den += float(torch.sum(b ** 2))
         rel = (num ** 0.5) / max(den ** 0.5, 1e-12)
-        return ("weight_avg: mode=%s snapshots=%d averaged_tensors=%d "
+        cov = ("" if self.coverage is None
+               else " coverage=%d/%d" % (self.coverage[0], self.coverage[1]))
+        return ("weight_avg: mode=%s snapshots=%d averaged_tensors=%d%s "
                 "relative_distance_from_live=%.4f"
-                % (self.mode, self.n, len(self._avg), rel))
+                % (self.mode, self.n, len(self._avg), cov, rel))

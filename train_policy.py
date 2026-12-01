@@ -1027,7 +1027,10 @@ def main(cfg):
                 if test_loader is not None and not use_diffusion:
                     _rates = {}
                     for _tag, _sd in (("live", _live_sd), ("avg", _avg_sd)):
-                        _raw.load_state_dict(_sd)
+                        # _fix_vqvae_keys because both dicts come from state_dict(), whose VQVAE
+                        # keys are mangled (see weight_avg._averageable). Without the repair
+                        # load_state_dict raises on every key in that subtree.
+                        _raw.load_state_dict(_fix_vqvae_keys(_sd))
                         _raw.eval()
                         _acc, _cnt = 0.0, 0
                         with torch.no_grad():
@@ -1044,7 +1047,8 @@ def main(cfg):
                         wandb.log({"weight_avg/code_rate_live": _rates.get("live"),
                                    "weight_avg/code_rate_avg": _rates.get("avg"),
                                    "weight_avg/snapshots": int(_wa.n), "epoch": cfg.epochs})
-                _raw.load_state_dict(_live_sd)   # leave the process holding the live weights
+                # leave the process holding the live weights
+                _raw.load_state_dict(_fix_vqvae_keys(_live_sd))
             except Exception as _e:
                 print(f"[weight_avg] failed, model_avg.pt not written: {_e}")
                 traceback.print_exc()
