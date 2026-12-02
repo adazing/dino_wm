@@ -62,17 +62,27 @@ def _shift_overrides(cfg):
     return out
 
 
-# Config GROUPS that belong to a CHILD process, not to this loop. dagger_loop.py does no planning
-# and no training itself: it launches generate_planned_trajectories.py, train.py and
-# train_policy.py as separate processes, each of which loads its OWN config. So a key in one of
-# these groups has no effect here unless this file forwards it explicitly, and Hydra "++" creates
-# a missing key SILENTLY -- it does not error the way a bare "key=value" would. That combination
-# is how ++planner.action_clamp=null and ++planner.opt_steps=25 were accepted on the loop command
-# line, stored where nothing reads them, and discarded, leaving w1d_noclamp and w4b_opt to each
-# burn about 48 GPU-hours running an unmodified copy of w1c_ft. _planner_overrides forwards the
-# planner group; _check_child_group_overrides refuses to start on any of the rest.
-_CHILD_ONLY_GROUPS = ("encoder", "predictor", "decoder", "policy", "env", "dataset",
-                      "action_encoder", "proprio_encoder", "training", "optim")
+# Config groups that this loop AND its child processes both read. dagger_loop.py launches
+# generate_planned_trajectories.py, train.py and train_policy.py as separate processes, each
+# loading its own config, so a dotted override of one of these groups changes the loop's own copy
+# and does NOT reach the children. The loop genuinely uses them itself -- cfg.env.goal_dim,
+# cfg.encoder, cfg.policy and cfg.dataset.data_path at lines 207-211, 266 and 396 -- and Hydra's
+# `defaults:` list composes all four into every dagger config, so their PRESENCE is normal and
+# says nothing about what the caller asked for. Only the command line does.
+_SHARED_GROUPS = ("encoder", "predictor", "decoder", "policy", "env", "dataset",
+                  "action_encoder", "proprio_encoder", "training", "optim")
+
+
+def _is_unforwarded_override(ovr):
+    """Is this command-line override a dotted key in a group the children will not see?
+
+    A bare group selection such as `env=wall` is Hydra composition and is left alone. A dotted
+    key such as `env.kwargs.foo=1` or `policy.lr=3e-4` is a value override that changes only this
+    process's copy.
+    """
+    key = str(ovr).split("=", 1)[0].lstrip("+~")
+    return "." in key and key.split(".", 1)[0] in _SHARED_GROUPS
+
 
 
 def _flat_overrides(prefix, node):
@@ -107,24 +117,41 @@ def _planner_overrides(cfg):
     return _flat_overrides("planner", pl) if pl else []
 
 
-def _check_child_group_overrides(cfg):
-    """Refuse to start when a child process config group was set on the LOOP config.
+def _warn_unforwarded_overrides(cfg):
+    """Warn loudly about command-line overrides the child processes will never see.
 
-    Every group in _CHILD_ONLY_GROUPS is read by a child process and forwarded by nothing here,
-    so setting one on the loop is always a silent no-op. Neither dagger config defines any of
-    them, so a key found here can only have come from the caller command line. Raising costs a
-    second; not raising has cost two whole arms.
+    This reads the COMMAND LINE through HydraConfig, not the composed config. An earlier version
+    tested the composed config and raised, which was wrong twice over: `defaults:` puts env,
+    dataset, encoder and policy into every dagger config, so the test fired on every run, and
+    those groups are read by this loop as well, so "silently ignored" was not even the right
+    description. It raised, and on 2026-12-01 it killed all seven freshly submitted arms 35
+    seconds in. Hence a warning, never an exception: a loop that refuses to start is worse than
+    the mistake it is guarding against, and the one override that actually caused real damage
+    (planner.*) is now forwarded rather than warned about.
     """
-    bad = sorted(g for g in _CHILD_ONLY_GROUPS if cfg.get(g, None))
-    if not bad:
-        return
-    raise ValueError(
-        "these config groups were set on the dagger config but are read only by the child "
-        "processes this loop launches, so they would be silently ignored: "
-        + ", ".join(bad)
-        + ". Route each to the child that reads it: gen_overrides=[...] reaches generation, "
-          "train_overrides=[...] reaches policy training, wm_overrides=[...] reaches the "
-          "world-model fine-tune. planner.* is the one exception and IS forwarded.")
+    try:
+        from hydra.core.hydra_config import HydraConfig
+        task = [str(o) for o in HydraConfig.get().overrides.task]
+    except Exception:
+        return []            # not under Hydra's app wrapper, or no override record
+    bad = [o for o in task if _is_unforwarded_override(o)]
+    if bad:
+        print("[dagger] " + "!" * 70)
+        print("[dagger] WARNING: these overrides change THIS process only. The generation, "
+              "world-model")
+        print("[dagger]          and policy-training subprocesses each load their own config and "
+              "will")
+        print("[dagger]          NOT see them:")
+        for o in bad:
+            print("[dagger]            %s" % o)
+        print("[dagger]          Route them to the child that reads each one: "
+              "gen_overrides=[...] to")
+        print("[dagger]          generation, train_overrides=[...] to policy training, "
+              "wm_overrides=[...]")
+        print("[dagger]          to the world-model fine-tune. planner.* needs none of this and "
+              "IS forwarded.")
+        print("[dagger] " + "!" * 70)
+    return bad
 
 
 def _hy(v):
@@ -416,8 +443,8 @@ def main(cfg):
     # running pool totals, rebuilt from the summary so a resume continues the counts
     pool_traj = sum(int(x.get("trajectories_added") or 0) for x in summary["rounds"])
     pool_succ = sum(int(x.get("successes_added") or 0) for x in summary["rounds"])
-    # Fail now, not in 48 hours, if a child process config group was set on this loop.
-    _check_child_group_overrides(cfg)
+    # Say so now, not in 48 hours, if an override will not reach the child that reads it.
+    _warn_unforwarded_overrides(cfg)
     _plan_ovr = _planner_overrides(cfg)
     if _plan_ovr:
         print("[dagger] forwarding to the planner: " + " ".join(_plan_ovr))
