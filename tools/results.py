@@ -3,7 +3,11 @@
 Everything comes from files the loop already wrote:
   rounds/round_NN/train/metrics_final.json   the reported metric, per round
   dagger_summary.json                        planner success per round, per generation arm
-  rounds/round_NN/relabel_eval.json          planner vs policy on identical tasks (needs B8 fixed)
+  rounds/round_NN/relabel_eval.json          planner vs policy on identical tasks, written by the
+                                             loop itself
+  relabel_eval.json (at the ARM root)        the same, written by running
+                                             tools/eval_policy_on_relabel.py --run_dir <arm> by
+                                             hand; one list covering every round
   rounds/round_NN/gen/measure/planned/manifest.json
                                              the fixed-task measurement arm: planner success AND
                                              world-model latent error on the SAME tasks every
@@ -28,6 +32,42 @@ def _load(p):
         return None
 
 
+def relabel_rows(arm):
+    """Round -> relabel row, merged from the two places the comparison can be written.
+
+    tools/eval_policy_on_relabel.py writes ONE list to `--out`, defaulting to
+    `<run_dir>/relabel_eval.json`. The loop calls it per round with
+    `--out rounds/round_NN/relabel_eval.json`, so each of those holds a single row; running the
+    tool by hand over a finished arm writes `<arm>/relabel_eval.json` holding every round. This
+    reader takes both, and prefers whichever row actually carries a planner rate, because the
+    loop's own per-round call can produce None: it resolves the planner rate from
+    `dagger_summary.json`, which may not yet hold the current round when the call runs.
+    """
+    out = {}
+    for p in [os.path.join(arm, "relabel_eval.json")] + sorted(
+            glob.glob(os.path.join(arm, "rounds", "round_*", "relabel_eval.json"))):
+        rows = _load(p)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            r = row.get("round")
+            if r is None:
+                continue
+            prev = out.get(int(r))
+            if prev is None or (prev.get("planner_success_rate") is None
+                                and row.get("planner_success_rate") is not None):
+                out[int(r)] = row
+    return out
+
+
+def _horizons(row):
+    """The relabel horizons present in a row, ascending."""
+    return sorted(int(k.split("_h")[-1]) for k in row
+                  if k.startswith("policy_max_success_h"))
+
+
 def measure_row(arm, rnd):
     """The fixed-task measurement arm for one round.
 
@@ -47,6 +87,7 @@ def measure_row(arm, rnd):
 def arm_rows(arm, metric):
     """Per round: the reported metric, the planner's own success, and the relabel gap."""
     summ = _load(os.path.join(arm, "dagger_summary.json")) or {}
+    rel_by_round = relabel_rows(arm)
     by_round = {int(r.get("round", -1)): r for r in summ.get("rounds", [])}
     rows = []
     for d in sorted(glob.glob(os.path.join(arm, "rounds", "round_*"))):
@@ -63,17 +104,14 @@ def arm_rows(arm, metric):
         s = by_round.get(rnd, {})
         gen = (s.get("generated") or {})
         msr = s.get("measure") or measure_row(arm, rnd)
-        rel = _load(os.path.join(d, "relabel_eval.json"))
+        r0 = rel_by_round.get(rnd) or {}
         gap = None
-        if isinstance(rel, list) and rel:
-            r0 = rel[-1]
-            hs = sorted(int(k.split("_h")[-1]) for k in r0
-                        if k.startswith("policy_max_success_h"))
-            pl = r0.get("planner_success_rate")
-            if hs and pl is not None:
-                pm = r0.get("policy_max_success_h%d" % hs[0])
-                if pm is not None:
-                    gap = pl - pm
+        hs = _horizons(r0)
+        pl = r0.get("planner_success_rate")
+        if hs and pl is not None:
+            pm = r0.get("policy_max_success_h%d" % hs[0])
+            if pm is not None:
+                gap = pl - pm
         rows.append({
             "round": rnd,
             "best": pick(best),
@@ -85,6 +123,8 @@ def arm_rows(arm, metric):
             "wm_err": msr.get("wm_latent_err"),
             "pool": s.get("pool_trajectories"),
             "gap": gap,
+            "rel_planner": pl,
+            "rel_policy": {h: r0.get("policy_max_success_h%d" % h) for h in hs},
             "done": os.path.isfile(os.path.join(d, "DONE")),
         })
     return rows
@@ -149,6 +189,20 @@ def main():
         if n_ep:
             print("  -> rounds whose best epoch was 0 (training improved nothing): %d/%d"
                   % (ep0, n_ep))
+        _rp = [r["rel_planner"] for r in rows if r["rel_planner"] is not None]
+        if _rp:
+            # Planner and policy on IDENTICAL start/goal pairs. The planner gets goal_H*frameskip
+            # = 25 environment actions; the policy is scored at each relabel horizon, so the
+            # h25 column is the only like-for-like comparison and any gain at h300 is the larger
+            # action budget rather than a better controller.
+            _hs_all = sorted({h for r in rows for h in (r["rel_policy"] or {})})
+            _parts = ["planner %.3f" % (sum(_rp) / len(_rp))]
+            for h in _hs_all:
+                _v = [r["rel_policy"][h] for r in rows
+                      if r["rel_policy"] and r["rel_policy"].get(h) is not None]
+                if _v:
+                    _parts.append("policy@h%d %.3f" % (h, sum(_v) / len(_v)))
+            print("  -> same tasks, means over %d rounds: %s" % (len(_rp), ", ".join(_parts)))
         print()
         summary.append((name, max(vals) if vals else None, vals[-1] if vals else None,
                         (sum(msr) / len(msr)) if msr else None,
