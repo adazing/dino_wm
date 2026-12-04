@@ -798,6 +798,14 @@ def main(cfg):
             ]
             # adajepa restricts adaptation to the predictor's last transformer block, which is why
             # it survives lr 5e-4 where a full-predictor fine-tune at that rate collapsed.
+            # Average the fine-tune's epochs instead of taking whichever epoch it stopped on.
+            # These live in the world-model TRAIN config, so like the policy's weight_avg_* keys
+            # they have to be forwarded explicitly or setting them on the dagger config does
+            # nothing. Forwarded only when set, so an arm that leaves them null is unaffected.
+            for _k in ("wm_weight_avg", "wm_weight_avg_ema_power", "wm_weight_avg_start_epoch"):
+                _v = cfg.get(_k, None)
+                if _v is not None:
+                    cmd += [f"++{_k}={_v}"]
             if bool(cfg.get("wm_finetune_last_layer_only", False)):
                 cmd += ["++finetune_last_layer_only=true"]
             # Keep the action/proprio encoders fixed across the fine-tune. Default true: the
@@ -888,7 +896,10 @@ def main(cfg):
                                ("weight_avg_start_epoch", "weight_avg_start_epoch"),
                                ("weight_avg_ema_power", "weight_avg_ema_power"),
                                ("select_metric", "policy_select_metric"),
-                               ("select_mode", "policy_select_mode")):
+                               ("select_mode", "policy_select_mode"),
+                               # oversample the END of the pool, so late rounds' few hard
+                               # trajectories are not outvoted by the easy early ones
+                               ("planned_recency_weight", "train_recency_weight")):
             _val = cfg.get(_cfg_key, None)
             if _val is not None:
                 cmd += [f"++{_key}={_val}"]

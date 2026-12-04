@@ -332,6 +332,26 @@ measure_fixed_tasks: true
 #   300  the goal25 budget. Separates "the policy is slower" from "the policy cannot".
 relabel_eval_horizons: 25,300
 
+# AVERAGE THE WORLD-MODEL FINE-TUNE'S EPOCHS instead of keeping whichever epoch it stopped on.
+# null/off = unchanged behaviour, so every arm run before 2026-12-03 is unaffected.
+#   uniform  equal weight to every epoch snapshot (SWA, Izmailov et al. 2018)
+#   ema      recent epochs weighted more, decay (1+t)^-wm_weight_avg_ema_power
+# Only the predictor's TRAINABLE parameters are averaged, which under
+# wm_finetune_last_layer_only is the last transformer block plus the final norm. The averaged
+# weights are written back into model_latest.pth at the end of the fine-tune, which is the file
+# the next round's generation and (under wm_finetune_from=chain) the next fine-tune start from;
+# the per-epoch checkpoints stay un-averaged so a round is still inspectable epoch by epoch.
+#
+# WHY. The fine-tune ends wherever its last epoch lands, and with chaining that endpoint seeds
+# the next round, so epoch noise compounds instead of cancelling. On w6a_ftfair the fixed probe's
+# wm_latent_err over rounds 1-8 is 37.94, 44.81, 41.38, 42.36, 36.92, 41.36, 44.83, 39.16: a
+# 7.9-point spread with no trend. Like the policy's weight averaging this REMOVES a choice
+# rather than adding a way to make one, so it needs no held-out selection signal -- which
+# matters because the best offline metric correlates with success at only Spearman -0.31.
+wm_weight_avg: null
+wm_weight_avg_ema_power: 0.6666666666666666
+wm_weight_avg_start_epoch: 0
+
 wm_overrides: []
 
 # NOTE data_source is no longer configured here: dagger_loop DERIVES it from
@@ -355,6 +375,17 @@ wm_overrides: []
 # that is the old data_source=both arm, and dagger_loop derives data_source from these two caps.
 policy_max_original_windows: 0
 policy_max_planned_windows: null
+# OVERSAMPLE THE END OF THE POOL in policy training. 1.0 = exact no-op (the default). With w the
+# newest trajectory is repeated w times and the oldest once, interpolated linearly; shards merge
+# in sorted filename order and generation writes one shard group per round, so a trajectory's
+# index in the pool is its chronological rank.
+#
+# WHY. Generation targets the policy's failures, so difficulty rises every round and planner
+# yield collapses: on w1b_froz the per-round surviving counts are 71, 72, 35, 36, 16, 12, 9, 16,
+# 8, 8 (283 total). Round 9 contributes 8 trajectories out of 283, under 3%, so the trajectories
+# from the hardest tasks -- the ones meant to correct the policy -- are outvoted by the easy
+# early ones. This is the knob that tests whether that dilution is what stalls the policy.
+train_recency_weight: null
 # Per-arm policy-training overrides, appended after train_overrides so they win. null = use
 # whatever train_overrides says. Set these at launch, e.g. a data_source=both arm wants far fewer
 # epochs than a planned-only arm because its dataset is orders of magnitude larger:

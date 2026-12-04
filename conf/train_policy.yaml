@@ -23,6 +23,9 @@ planned_data_path: /nas/ada/dev/dino_wm/plan_outputs/20260723001035_2026-07-13_2
 
 # Train only on planned trajectories that reached their goal.
 planned_only_successes: false   # keep only trajectories that reached the goal (needs 'successes' metadata)
+# Oversample the END of the planned pool: 1.0 = no-op, w = newest trajectory repeated w
+# times and oldest once, linear in between. See datasets/planned_dset.py for why.
+planned_recency_weight: 1.0
 planned_max_trajectories: 500   # cap how many planned trajectories to use, after filtering. Null = all
 # WHICH planned trajectories the cap keeps once the pool exceeds it.
 planned_selection: first

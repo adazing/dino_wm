@@ -183,6 +183,8 @@ class Trainer:
         self.action_encoder = None
         self.proprio_encoder = None
         self.predictor = None
+        self._wm_wa = None       # set in setup; see wm_weight_avg below
+        self._wm_wa_start = 0
         self.decoder = None
         self.train_encoder = self.cfg.model.train_encoder
         self.train_predictor = self.cfg.model.train_predictor
@@ -670,6 +672,31 @@ class Trainer:
             log.info(f"action and proprio encoders FROZEN ({_n_enc:,} params); "
                      f"training.action_encoder_lr has no effect")
 
+        # WORLD-MODEL WEIGHT AVERAGING, the same device train_policy.py already uses for the
+        # policy. Off unless wm_weight_avg is set, so every existing arm is bit-identical.
+        #
+        # Why: a fine-tune round ends wherever its last epoch lands, and that endpoint becomes
+        # the next round's starting point under wm_finetune_from=chain, so epoch-to-epoch noise
+        # compounds across rounds instead of cancelling. Measured on w6a_ftfair, wm_latent_err
+        # on the FIXED probe over rounds 1-8 is 37.94, 44.81, 41.38, 42.36, 36.92, 41.36, 44.83,
+        # 39.16 -- a 7.9-point spread with no trend, which is what an unaveraged endpoint looks
+        # like. Averaging removes the implicit "whichever epoch we stopped on" choice rather
+        # than adding a way to make it, which is why it needs no held-out selection signal.
+        #
+        # Only the predictor is averaged: the encoders are frozen here (above), and
+        # WeightAverager averages exactly the float parameters that require grad, so under
+        # finetune_last_layer_only that is the last transformer block plus the final norm and
+        # nothing else. Non-averaged entries are copied from the live model.
+        self._wm_wa = None
+        _wm_wa_mode = self.cfg.get("wm_weight_avg", None)
+        if _wm_wa_mode is not None and str(_wm_wa_mode).lower() not in ("none", "off", "false"):
+            from weight_avg import WeightAverager
+            self._wm_wa = WeightAverager(
+                mode=str(_wm_wa_mode),
+                ema_power=float(self.cfg.get("wm_weight_avg_ema_power", 2.0 / 3.0)))
+            self._wm_wa_start = int(self.cfg.get("wm_weight_avg_start_epoch", 0))
+            log.info(f"wm_weight_avg mode={_wm_wa_mode} start_epoch={self._wm_wa_start}")
+
         if self.accelerator.is_main_process:
             self.wandb_run.watch(self.action_encoder)
             self.wandb_run.watch(self.proprio_encoder)
@@ -825,6 +852,10 @@ class Trainer:
             self.accelerator.wait_for_everyone()
             self.val()
             self.logs_flash(step=self.epoch)
+            if self._wm_wa is not None and self.epoch >= self._wm_wa_start:
+                self._wm_wa.update(self.accelerator.unwrap_model(self.predictor))
+                log.info(f"[wm_weight_avg] epoch {self.epoch}: "
+                         + self._wm_wa.report(self.accelerator.unwrap_model(self.predictor)))
             if self.epoch % self.cfg.training.save_every_x_epoch == 0:
                 ckpt_path, model_name, model_epoch = self.save_ckpt()
                 # main thread only, launch planning jobs on the saved ckpt
@@ -855,6 +886,19 @@ class Trainer:
                     )
                     with lock:
                         self.job_set.update(jobs)
+
+        # The loop is done. Fold the average into the live predictor and re-save, so
+        # model_latest.pth -- the file dagger_loop hands to the next round's generation and
+        # fine-tune -- holds the averaged weights rather than the last epoch's. Done here and
+        # not in save_ckpt so that the per-epoch checkpoints stay un-averaged and the run is
+        # still inspectable epoch by epoch.
+        if self._wm_wa is not None and self._wm_wa.n > 0:
+            _pred = self.accelerator.unwrap_model(self.predictor)
+            log.info(f"[wm_weight_avg] folding {self._wm_wa.n} snapshots into the predictor: "
+                     + self._wm_wa.report(_pred))
+            _pred.load_state_dict(self._wm_wa.state_dict(_pred))
+            self.save_ckpt()
+            log.info("[wm_weight_avg] re-saved model_latest.pth from the averaged predictor")
 
     def err_eval_single(self, z_pred, z_tgt):
         logs = {}

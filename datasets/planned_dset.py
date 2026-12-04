@@ -37,7 +37,7 @@ class PlannedTrajDataset(TrajDataset):
     def __init__(self, data_path: str, transform: Optional[Callable] = None,
                  only_successes: bool = False, max_trajectories: Optional[int] = None,
                  selection: str = "first", selection_seed: int = 0,
-                 select: str = "all",
+                 select: str = "all", recency_weight: float = 1.0,
                  proprio_mean=None, proprio_std=None):
         """only_successes: keep only trajectories that reached the goal (needs the
         'successes' metadata). max_trajectories: cap how many to keep, applied after the
@@ -47,6 +47,21 @@ class PlannedTrajDataset(TrajDataset):
         'recent' -> the LAST N: a chronological queue over a growing pool, since shards
         'random' -> N drawn uniformly without replacement from the whole pool, seeded by
         'random_with_replacement' -> N drawn WITH replacement, so a trajectory can appear
+
+        recency_weight OVERSAMPLES the end of the pool. 1.0 (the default) is an exact no-op.
+        Shards are merged in sorted filename order (_load_payload), and generation writes one
+        shard group per DAgger round, so a trajectory's index in the pool IS its chronological
+        rank -- no extra metadata is needed to know which round it came from. With
+        recency_weight=w the last trajectory is repeated w times and the first once, linearly
+        interpolated in between, so later rounds carry proportionally more weight in the
+        behaviour-cloning loss.
+
+        Why this exists: DAgger draws each round's tasks from the policy's failures, so task
+        difficulty rises every round and planner yield collapses -- measured on w1b_froz, the
+        per-round surviving-trajectory counts are 71, 72, 35, 36, 16, 12, 9, 16, 8, 8. Round 9
+        contributes 8 trajectories to a pool of 283, under 3%, so the trajectories from the
+        hardest tasks are outvoted by the easy early ones they were meant to correct. This is
+        the knob that tests whether that dilution is what stalls the policy.
 
         select picks which trajectories to keep.
           all          every trajectory
@@ -125,9 +140,29 @@ class PlannedTrajDataset(TrajDataset):
                 raise ValueError(
                     f"selection must be 'first' | 'recent' | 'random' | "
                     f"'random_with_replacement', got {selection!r}")
+        # Applied after max_trajectories so that cap keeps meaning DISTINCT trajectories, and
+        # after the success filter so ranks are over what is actually trained on. keep stays in
+        # chronological order and _sel indexes by position, so repeated indices are fine.
+        _rw = float(recency_weight)
+        if _rw != 1.0:
+            if _rw < 1.0:
+                raise ValueError(
+                    f"recency_weight must be >= 1.0 (1.0 = no oversampling, w = the last "
+                    f"trajectory repeated w times); got {_rw}")
+            if len(keep) > 1:
+                _n = len(keep)
+                _exp = []
+                for _rank, _i in enumerate(keep):
+                    _reps = int(round(1.0 + (_rw - 1.0) * _rank / (_n - 1)))
+                    _exp.extend([_i] * max(1, _reps))
+                print(f"[planned] recency_weight={_rw}: {_n} distinct trajectories -> "
+                      f"{len(_exp)} training entries (last repeated "
+                      f"{int(round(_rw))}x, first 1x)")
+                keep = _exp
+        self.recency_weight = _rw
         print(f"[planned] {self.data_path}: {len(keep)}/{len(seq_lengths)} trajectories kept "
               f"(only_successes={only_successes}, max_trajectories={max_trajectories}, "
-              f"selection={selection})")
+              f"selection={selection}, recency_weight={_rw})")
         self.n_kept = len(keep)   # what actually gets trained on
         if len(keep) == 0:
             raise ValueError(

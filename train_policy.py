@@ -227,7 +227,8 @@ def _build_eval_traj_dataset(cfg, traj_dset, goal_source, pass_type,
             only_successes=bool(cfg.get("planned_only_successes", False)),
             max_trajectories=cfg.get("planned_max_trajectories", None),
             selection=str(cfg.get("planned_selection", "first")),
-            selection_seed=int(cfg.get("planned_selection_seed", cfg.seed)))
+            selection_seed=int(cfg.get("planned_selection_seed", cfg.seed)),
+            recency_weight=float(cfg.get("planned_recency_weight", 1.0)))
         n_planned = len(planned_dset)
     perm = _bc_train_perm(n_orig + n_planned, cfg.train_fraction, cfg.seed)
 
@@ -452,6 +453,9 @@ def main(cfg):
             # (chronological queue) | random | random_with_replacement.
             selection=str(cfg.get("planned_selection", "first")),
             selection_seed=int(cfg.get("planned_selection_seed", cfg.seed)),
+            # must match the eval-side construction above or goal_source=train replays a
+            # different subset than BC trained on
+            recency_weight=float(cfg.get("planned_recency_weight", 1.0)),
         )]
     # fail fast if the configured action dim doesn't match the actual data
     ref = (original or planned)[0]
